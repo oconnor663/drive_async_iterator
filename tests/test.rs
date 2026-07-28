@@ -1,10 +1,7 @@
 #![feature(async_iterator)]
-#![feature(async_for_loop)]
 #![feature(gen_blocks)]
-#![feature(yield_expr)]
-#![allow(unused_features)]
 
-use drive_async_iterator::{NeverDone, drive};
+use drive_async_iterator::{NeverDone, drive_next};
 use futures::future::{BoxFuture, FutureExt, pending, ready};
 use futures::stream::FuturesUnordered;
 use std::async_iter::{AsyncIterator, PollNext};
@@ -16,14 +13,17 @@ use tokio::time::{Duration, sleep, timeout};
 #[tokio::test]
 async fn test_drive() {
     let mut finished = false;
-    drive!(iter = futures::stream::iter([1, 2, 3]), {
+    let s = drive_next(futures::stream::iter([1, 2, 3]), async |iter| {
         assert_eq!(iter.next().await, Some(1));
         assert_eq!(iter.next().await, Some(2));
         assert_eq!(iter.next().await, Some(3));
         assert_eq!(iter.next().await, None);
         finished = true;
-    },); // Test that the trailing comma is allowed.
+        "hello"
+    })
+    .await;
     assert!(finished);
+    assert_eq!(s, "hello");
 }
 
 #[tokio::test]
@@ -36,11 +36,12 @@ async fn test_mutex() {
     let futures = FuturesUnordered::new();
     futures.push(foo());
     futures.push(foo());
-    drive!(futures, {
+    drive_next(futures, async |futures| {
         while let Some(_) = futures.next().await {
             foo().await; // Should not deadlock here!
         }
-    },); // Test that the trailing comma is allowed.
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -53,25 +54,26 @@ async fn test_delayed_next() {
         42
     });
     assert!(lock.try_lock().is_err());
-    drive!(futures, {
+    drive_next(futures, async |futures| {
         // `futures` should make progress even before the call to `next`, so `guard` should get
         // dropped promptly. If not, we'll deadlock here.
         let _guard = lock.lock().await;
         assert_eq!(futures.next().await, Some(42));
         assert_eq!(futures.next().await, None);
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_cancelled_next() {
     let futures = FuturesUnordered::new();
     futures.push(async {
-        sleep(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(100)).await;
         42
     });
     let mut iterations = 0;
-    drive!(futures, {
-        // Call `next` in a loop with a tight timeout. It'll get cancelled several times before it
+    drive_next(futures, async |futures| {
+        // Call `next` in a loop with a tight timeout. It'll get cancelled many times before it
         // eventually returns the item.
         loop {
             iterations += 1;
@@ -81,8 +83,10 @@ async fn test_cancelled_next() {
                 break;
             }
         }
-    });
-    assert!(iterations > 5);
+    })
+    .await;
+    // Use a very loose lower bound to avoid spurious failures.
+    assert!(iterations > 10);
 }
 
 #[tokio::test]
@@ -115,26 +119,28 @@ async fn test_poll_progress_after_item() {
         item_yielded: false,
         sender: Some(sender),
     };
-    drive!(iter, {
+    drive_next(iter, async |iter| {
         assert_eq!(iter.next().await, Some(()));
         // At this point we've taken an item from the stream, but `poll_progress` hasn't yet been
-        // called. (It better for performance if we don't call it every time.)
+        // called. (It's better for performance if we don't call it every time.)
         assert!(receiver.try_recv().is_err());
         // However, now we're going to go wait on something else, and we need to make sure
         // `poll_progress` gets called "on the way out" so that in general it can register wakeups.
         // If it doesn't, the channel setup in this test will deadlock.
         receiver.await.unwrap();
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_concurrent_nexts() {
-    drive!(iter = futures::stream::iter([1, 2]), {
+    drive_next(futures::stream::iter([1, 2]), async |iter| {
         let (option1, option2) = futures::future::join(iter.next(), iter.next()).await;
         let mut items = [option1.unwrap(), option2.unwrap()];
         items.sort();
         assert_eq!(items, [1, 2]);
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -144,15 +150,16 @@ async fn test_pending_then_done() {
     async gen fn foo() {
         sleep(Duration::from_millis(10)).await;
     }
-    drive!(iter = foo(), {
+    drive_next(foo(), async |iter| {
         assert_eq!(iter.next().await, None);
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_with_mut() {
     use futures::FutureExt;
-    drive!(iter = FuturesUnordered::new(), {
+    drive_next(FuturesUnordered::new(), async |iter| {
         iter.with_mut(|maybe_iter| {
             maybe_iter.unwrap().push(
                 async {
@@ -175,23 +182,25 @@ async fn test_with_mut() {
         });
         assert_eq!(iter.next().await, Some(99));
         assert_eq!(iter.next().await, None);
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>(_: &T) {}
     let future = async {
-        drive!(iter = futures::stream::iter([1, 2, 3]), {
+        drive_next(futures::stream::iter([1, 2, 3]), async |iter| {
             while let Some(_) = iter.next().await {}
-        });
+        })
+        .await;
     };
     assert_send_sync(&future);
 }
 
 #[tokio::test]
 async fn test_with_mut_after_drop() {
-    drive!(iter = futures::stream::iter([()]), {
+    drive_next(futures::stream::iter([()]), async |iter| {
         iter.with_mut(|maybe| assert!(maybe.is_some()));
         assert!(iter.next().await.is_some());
         iter.with_mut(|maybe| assert!(maybe.is_some()));
@@ -199,28 +208,31 @@ async fn test_with_mut_after_drop() {
         iter.with_mut(|maybe| assert!(maybe.is_none()));
         assert!(iter.next().await.is_none());
         iter.with_mut(|maybe| assert!(maybe.is_none()));
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
 #[should_panic]
 async fn test_reentrant_with_mut() {
-    drive!(iter = futures::stream::iter([()]), {
+    drive_next(futures::stream::iter([()]), async |iter| {
         iter.with_mut(|_| {
             iter.with_pin_mut(|_| {});
         });
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
 #[should_panic]
 async fn test_reentrant_with_mut_the_other_way() {
     // Same as above, but reversing inner and outer just for fun.
-    drive!(iter = futures::stream::iter([()]), {
+    drive_next(futures::stream::iter([()]), async |iter| {
         iter.with_pin_mut(|_| {
             iter.with_mut(|_| {});
         });
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -230,7 +242,7 @@ async fn test_never_done_add_work_after_cancelled_next() {
     }
     let futures = NeverDone::new(FuturesUnordered::new());
     futures.push(forty_two());
-    drive!(futures, {
+    drive_next(futures, async |futures| {
         assert_eq!(futures.next().await, Some(42));
         // At this point the `FuturesUnordered` is empty. `next` would block forever, because the
         // `FuturesUnordered` is returning `Done`, and `NeverDone` converts that to `Pending`.
@@ -239,7 +251,8 @@ async fn test_never_done_add_work_after_cancelled_next() {
         // Now, add more work and call `next` again. We're testing that this doesn't deadlock.
         futures.with_mut(|f| f.unwrap().push(forty_two()));
         assert_eq!(futures.next().await, Some(42));
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -250,7 +263,7 @@ async fn test_bare_add_work_after_cancelled_next() {
     // `with_mut`, rather than relying on `NeverDone` to trigger wakeups for us.
     let futures: FuturesUnordered<BoxFuture<u32>> = FuturesUnordered::new();
     futures.push(pending().boxed());
-    drive!(futures, {
+    drive_next(futures, async |futures| {
         // Start a call to `next` but cancel it after a short while. This also absorbs any
         // immediate wakeups that `FuturesUnordered` might trigger. See:
         // https://github.com/rust-lang/futures-rs/blob/f68806c1205a6495d5c381bc9180d162e791b010/futures-util/src/stream/futures_unordered/mod.rs#L545
@@ -265,7 +278,8 @@ async fn test_bare_add_work_after_cancelled_next() {
         });
         // Wait on that future. This shouldn't deadlock!
         assert_eq!(futures.next().await, Some(42));
-    });
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -274,7 +288,7 @@ async fn test_bare_add_work_after_cancelled_next_concurrent() {
     // call to `next`.
     let futures: FuturesUnordered<BoxFuture<u32>> = FuturesUnordered::new();
     futures.push(pending().boxed());
-    drive!(futures, {
+    drive_next(futures, async |futures| {
         assert!(
             timeout(Duration::from_millis(10), futures.next())
                 .await
@@ -291,35 +305,6 @@ async fn test_bare_add_work_after_cancelled_next_concurrent() {
                 assert_eq!(futures.next().await, Some(42));
             }
         );
-    });
-}
-
-#[tokio::test]
-async fn test_value() {
-    async fn foo() -> u32 {
-        drive!(iter = futures::stream::iter([()]), { 42 })
-    }
-    assert_eq!(foo().await, 42);
-}
-
-#[tokio::test]
-async fn test_return() {
-    async fn foo() -> u32 {
-        drive!(iter = futures::stream::iter([()]), {
-            return 42;
-        });
-        unreachable!();
-    }
-    assert_eq!(foo().await, 42);
-}
-
-#[tokio::test]
-async fn test_error() {
-    async fn foo() -> std::io::Result<()> {
-        drive!(iter = futures::stream::iter([()]), {
-            std::fs::File::open("/nonexistent/file.txt")?;
-        });
-        Ok(())
-    }
-    assert!(foo().await.is_err());
+    })
+    .await;
 }
