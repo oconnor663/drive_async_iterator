@@ -139,9 +139,9 @@ today.
 
 Note also that calling `next` on a `NeverDone` async iterator will never return `None`.
 Instead, it'll block potentially forever waiting for the iterator to yield more items. That's
-different from the behavior of `StreamExt::next` today, which returns `None` immediately in the
-empty case. The blocking behavior avoids accidental hot loops in some cases, but it can also
-cause some existing callers to block forever unexpectedly.
+different from the behavior of `FuturesUnordered::next` today, which returns `None` immediately
+in the empty case. The blocking behavior might avoid accidental hot loops in some cases, but it
+can also cause some existing callers to block forever unexpectedly.
 
 [`FuturesUnordered`]: https://docs.rs/futures/latest/futures/stream/struct.FuturesUnordered.html
 [`StreamMap`]: https://docs.rs/tokio-stream/latest/tokio_stream/struct.StreamMap.html
